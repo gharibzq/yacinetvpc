@@ -1,0 +1,186 @@
+﻿
+<!DOCTYPE html>
+<html lang='ar' dir='rtl'>
+<head>
+    <meta charset='utf-8'>
+    <meta name='viewport' content='width=device-width, initial-scale=1'>
+    <meta name='referrer' content='no-referrer' />
+    <title>Falcon Tv Pc Player</title>
+    <!-- Shaka Player UI & Core -->
+    <script src='https://cdnjs.cloudflare.com/ajax/libs/shaka-player/4.3.5/shaka-player.ui.js'></script>
+    <link rel='stylesheet' href='https://cdnjs.cloudflare.com/ajax/libs/shaka-player/4.3.5/controls.css'>
+    <style>
+        html, body {
+            margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden;
+        }
+        .shaka-video-container {
+            width: 100%; height: 100%;
+        }
+        video {
+            width: 100%; height: 100%; background: #000;
+        }
+    </style>
+</head>
+<body>
+    <div class='shaka-video-container' data-shaka-player-container>
+        <video autoplay data-shaka-player id='video'></video>
+    </div>
+    <script>
+        let isPlayerInitialized = false;
+        async function initPlayer() {
+            if (isPlayerInitialized) return;
+            isPlayerInitialized = true;
+
+            shaka.polyfill.installAll();
+            if (!shaka.Player.isBrowserSupported()) {
+                console.error('Browser not supported');
+                return;
+            }
+
+            const video = document.getElementById('video');
+            const ui = video['ui'];
+            const controls = ui ? ui.getControls() : null;
+            const player = controls ? controls.getPlayer() : new shaka.Player(video);
+
+            const clearKeys = {};
+            const playerConfig = {
+                manifest: {
+                    dash: {
+                        ignoreMinBufferTime: true
+                    },
+                    retryParameters: {
+                        maxAttempts: 5,
+                        baseDelay: 1000,
+                        backoffFactor: 1.5,
+                        timeout: 10000
+                    }
+                },
+                streaming: {
+                    bufferingGoal: 15,
+                    rebufferingGoal: 2,
+                    bufferBehind: 30,
+                    stallEnabled: true,
+                    stallThreshold: 2,
+                    stallSkip: 0.5,
+                    jumpLargeGaps: true,
+                    alwaysStreamText: false,
+                    retryParameters: {
+                        maxAttempts: 5,
+                        baseDelay: 1000,
+                        backoffFactor: 1.5,
+                        timeout: 10000
+                    }
+                }
+            };
+
+            if (Object.keys(clearKeys).length > 0) {
+                playerConfig.drm = {
+                    clearKeys: clearKeys
+                };
+            }
+
+            player.configure(playerConfig);
+
+            player.addEventListener('error', function(event) {
+                const err = event.detail;
+                console.error('Shaka Error:', err);
+                if (err && (err.category === 6 || err.severity === 2)) {
+                    if (window.chrome && window.chrome.webview) {
+                        window.chrome.webview.postMessage('Failover:DRM_' + err.code);
+                    }
+                }
+            });
+
+            try {
+                await player.load('https://d12a2vxqkkh1bo.cloudfront.net/hls/1080p/playlist.m3u8');
+                await video.play().catch(function() {
+                    video.muted = true;
+                    video.play();
+                });
+
+                // Watchdog for live playback: detect black screen or permanent stall
+                if (window._watchdogTimer) {
+                    clearInterval(window._watchdogTimer);
+                    window._watchdogTimer = null;
+                }
+
+                let lastTime = -1;
+                let stallTicks = 0;
+                window._watchdogTimer = setInterval(function() {
+                    if (!video || video.paused) return;
+
+                    // Check if playback stalled
+                    if (video.currentTime === lastTime && video.currentTime > 0) {
+                        stallTicks++;
+                        if (stallTicks >= 4) {
+                            clearInterval(window._watchdogTimer);
+                            window._watchdogTimer = null;
+                            if (window.chrome && window.chrome.webview) {
+                                window.chrome.webview.postMessage('Failover:Stalled');
+                            }
+                        }
+                    } else {
+                        lastTime = video.currentTime;
+                        stallTicks = 0;
+                    }
+
+                    // Detect DRM failure / black screen: timeline moved but 0 video frames decoded
+                    if (video.currentTime > 2.5) {
+                        const quality = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : null;
+                        const decodedFrames = quality ? quality.totalVideoFrames : (video.webkitDecodedFrameCount || 0);
+                        if (quality && decodedFrames === 0) {
+                            console.warn('Black screen detected: 0 frames decoded after 2.5s');
+                            clearInterval(window._watchdogTimer);
+                            window._watchdogTimer = null;
+                            if (window.chrome && window.chrome.webview) {
+                                window.chrome.webview.postMessage('Failover:DecryptionFailed');
+                            }
+                        }
+                    }
+                }, 1000);
+
+            } catch (err) {
+                console.error('Load Error:', err);
+                if (window.chrome && window.chrome.webview) {
+                    window.chrome.webview.postMessage('Failover:LoadFailed');
+                }
+            }
+        }
+
+        document.addEventListener('shaka-ui-loaded', initPlayer);
+        document.addEventListener('DOMContentLoaded', function() {
+            setTimeout(initPlayer, 300);
+        });
+        window.addEventListener('load', function() {
+            setTimeout(initPlayer, 500);
+        });
+
+        let lastMove = 0;
+        let lastScreenX = -1;
+        let lastScreenY = -1;
+        window.addEventListener('mousemove', function(e) {
+            if (e.screenX === lastScreenX && e.screenY === lastScreenY) {
+                return;
+            }
+            lastScreenX = e.screenX;
+            lastScreenY = e.screenY;
+
+            const now = Date.now();
+            if (now - lastMove > 300) {
+                lastMove = now;
+                if (window.chrome && window.chrome.webview) {
+                    window.chrome.webview.postMessage('UserMouseMove');
+                }
+            }
+        });
+
+        window.addEventListener('keydown', function(e) {
+            if (e.key === 'Escape') {
+                if (window.chrome && window.chrome.webview) {
+                    window.chrome.webview.postMessage('Escape');
+                }
+            }
+        });
+    </script>
+</body>
+</html>
